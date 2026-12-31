@@ -1,0 +1,74 @@
+name: terraform
+on:
+  push:
+    branches: [main]
+    paths: ["terraform/**", "policy/**", ".github/workflows/terraform.yml", ".github/scripts/terraform-*.sh"]
+  pull_request:
+    paths: ["terraform/**", "policy/**", ".github/workflows/terraform.yml", ".github/scripts/terraform-*.sh"]
+  schedule:
+    - cron: "23 11 * * 1"   # Mondays: a plan that fails on drift
+permissions:
+  contents: read
+env:
+  # Pinned by checksum; .github/scripts/terraform-tools.sh checks them.
+  TERRAFORM_VERSION: 1.17.3
+  TERRAFORM_SHA256: c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
+  CONFTEST_VERSION: 0.71.1
+  CONFTEST_SHA256: c3f6b2a753bd56e377a1e51a95ae3e057f926f2e9139f7d5b5dfbbaf810f7985
+jobs:
+  # Format, validate every stack, and test the OPA guardrails. Checkov and Trivy
+  # scan the Terraform in security.yml.
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Terraform and conftest
+        run: .github/scripts/terraform-tools.sh
+      - name: Format
+        run: terraform fmt -check -recursive -diff terraform
+      - name: Validate every stack
+        run: |
+          set -euo pipefail
+          for s in terraform/stacks/*/; do
+            echo "::group::$s"
+            terraform -chdir="$s" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="$s" validate
+            echo "::endgroup::"
+          done
+      - name: OPA guardrail tests
+        run: conftest verify --policy policy/terraform
+      - name: Auto-fix Lambda tests
+        run: python3 -m unittest discover -v -s terraform/stacks/lab/autofix
+
+  # A read-only plan of every stack, each checked by the same guardrails. No
+  # stored keys: GitHub's OIDC token buys an hour in lab-terraform-plan
+  # (terraform/stacks/ci), which only this repository's pull requests and main
+  # branch can assume, and which reads configuration and the state, not data.
+  # Applies stay local, with SSO.
+  plan:
+    needs: checks
+    if: vars.AWS_PLAN_ENABLED == 'true'   # off in this public copy, which has no AWS accounts behind it
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_VAR_profile: ""
+      TF_VAR_member_role_name: lab-terraform-plan
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Terraform and conftest
+        run: .github/scripts/terraform-tools.sh
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::111111111111:role/lab-terraform-plan
+          role-session-name: github-plan-${{ github.run_id }}
+          aws-region: us-east-1
+      - name: Plan every stack and check each plan
+        run: .github/scripts/terraform-plan.sh
